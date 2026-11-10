@@ -48,9 +48,8 @@ class PositionalEncoding(nn.Module):
     def __init__(self, d_model: int, max_len: int = 5000):
         super().__init__()
         # we need 1 to broadcast along the time dimension
-        self.positional_encoding = nn.Parameter(
-            torch.randn(1, max_len, d_model), requires_grad=True
-        )
+        self.positional_encoding = nn.Parameter(torch.zeros(1, max_len, d_model))
+        nn.init.trunc_normal_(self.positional_encoding, std=0.02)
 
     def forward(self, x: torch.Tensor):
         # calculate the positional encoding
@@ -97,14 +96,12 @@ class Transformer(nn.Module):
         self.regression_head = RegressionHead(d_model, d_hidden, pred_len * n_action)
 
         # cls token to save the context
-        self.cls_token_emb = nn.Parameter(
-            torch.randn(1, 1, d_model), requires_grad=True
-        )
+        self.cls_token_emb = nn.Parameter(torch.zeros(1, 1, d_model))
+        nn.init.trunc_normal_(self.cls_token_emb, std=0.02)
         # register tokens
         self.n_registers = n_registers
-        self.reg_token_emb = nn.Parameter(
-            torch.randn(1, self.n_registers, d_model), requires_grad=True
-        )
+        self.reg_token_emb = nn.Parameter(torch.zeros(1, self.n_registers, d_model))
+        nn.init.trunc_normal_(self.reg_token_emb, std=0.02)
         self.ln = nn.LayerNorm([d_model])
 
     def forward(self, x: torch.Tensor):

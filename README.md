@@ -16,6 +16,7 @@ To achieve this, VANP uses a history of visual observations, future actions, and
 This repository contains three components: (1) the code to [parse](https://github.com/mhnazeri/VANP/blob/main/VANP/utils/parser.py) bag files from [MuSoHu](https://cs.gmu.edu/~xiao/Research/MuSoHu/) and [SCAND](https://www.cs.utexas.edu/~xiao/SCAND/SCAND.html), (2) [train code](https://github.com/mhnazeri/VANP/blob/a1af2922edf1a910359f2976c236bb459a3ad202/VANP/train_pretext.py#L114) for the pretext task, and (3) [train](https://github.com/mhnazeri/VANP/blob/a1af2922edf1a910359f2976c236bb459a3ad202/VANP/train_pretext.py#L361) and [validation](https://github.com/mhnazeri/VANP/blob/a1af2922edf1a910359f2976c236bb459a3ad202/VANP/train_pretext.py#L423) code for downstream navigation task using the pre-trained model.
 
 #### Updates
+* Nov 9, 2026: we ported the deployment code of [Hydra](https://github.com/mhnazeri/Hydra/tree/main/deployment) to VANP using AI. You can find the weights on [HF](https://huggingface.co/mhnazeri/VANP). Open an issue if there is a problem with the deployment port. Please note that the uploaded checkpoint is different from the one reported in the paper in two ways. 1) The weights are trained on the GNM datasets without filtering. 2) The visualization now uses grad-cam.
 * Jul 29, 2024: fix bug in PositionalEncoding
 * Jul 26, 2024: added more augmentation and gradient accumulation for better performance.
 * Jul 26, 2024: code cleanup, and general bug fixes.

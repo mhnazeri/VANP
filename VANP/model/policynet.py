@@ -34,19 +34,17 @@ class TransformerPolicy(nn.Module):
         encoder_layers = nn.TransformerEncoderLayer(
             d_model, nhead, d_hid, dropout, activation='gelu', batch_first=True, norm_first=True
         )
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers, enable_nested_tensor=False)
         self.controller = controller
         self.temp_predictor = nn.Linear(controller[0].in_features, 1)
         # ctx token to save the context
-        self.ctx_token_emb = nn.Parameter(
-            torch.randn(1, 1, d_model), requires_grad=True
-        )
+        self.ctx_token_emb = nn.Parameter(torch.zeros(1, 1, d_model))
+        nn.init.trunc_normal_(self.ctx_token_emb, std=0.02)
         # register tokens
         self.n_registers = n_registers
         if self.n_registers > 0:
-            self.reg_token_emb = nn.Parameter(
-                torch.randn(1, self.n_registers, d_model), requires_grad=True
-            )
+            self.reg_token_emb = nn.Parameter(torch.zeros(1, self.n_registers, d_model))
+            nn.init.trunc_normal_(self.reg_token_emb, std=0.02)
         self.ln = nn.LayerNorm([d_model])
 
     def forward(self, src: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -106,6 +104,7 @@ class MLPPolicy(nn.Module):
         self.temp_predictor = nn.Linear(controller[0].in_features, 1)
 
     def forward(self, src: torch.Tensor):
+        src = src.flatten(start_dim=1)
         actions = self.controller(src)
         temp_distance = self.temp_predictor(src)
         return actions, temp_distance

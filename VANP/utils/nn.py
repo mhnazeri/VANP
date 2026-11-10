@@ -6,7 +6,6 @@ import shutil
 import numpy as np
 import torch
 import torch.nn as nn
-from thop import profile, clever_format
 
 
 @torch.no_grad()
@@ -102,9 +101,9 @@ def init_weights(
                 if m.bias is not None:
                     fan_in, fan_out = nn.init._calculate_fan_in_and_fan_out(m.weight)
                     bound = 1 / (fan_out**0.5)
-                    nn.init.normal_(m.bias, -bound, bound)
+                    nn.init.uniform_(m.bias, -bound, bound)
 
-            # Kaiming_init does not work with Batchnorm
+            # Kaiming_init does not work with Batchnorm; use the identity init
             elif any(
                 [
                     isinstance(m, nn.BatchNorm1d),
@@ -112,10 +111,11 @@ def init_weights(
                     isinstance(m, nn.BatchNorm3d),
                 ]
             ):
-                nn.init.normal_(m.weight, mean=mean, std=std)
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
 
         return init
-    elif method == "kaiming_uniform_":
+    elif method == "kaiming_uniform":
 
         def init(m):
             if any(
@@ -131,7 +131,7 @@ def init_weights(
                     fan_in, fan_out = nn.init._calculate_fan_in_and_fan_out(m.weight)
                     bound = 1 / (fan_out**0.5)
                     nn.init.uniform_(m.bias, -bound, bound)
-            # Kaiming_init does not work with Batchnorm
+            # Kaiming_init does not work with Batchnorm; use the identity init
             elif any(
                 [
                     isinstance(m, nn.BatchNorm1d),
@@ -139,7 +139,8 @@ def init_weights(
                     isinstance(m, nn.BatchNorm3d),
                 ]
             ):
-                nn.init.uniform_(m.weight, mean=mean, std=std)
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
 
         return init
     elif method == "normal":
@@ -221,6 +222,8 @@ def init_weights(
 
 
 def op_counter(model, sample):
+    from thop import profile, clever_format
+
     model.eval()
     macs, params = profile(model, inputs=(*sample,))
     macs, params = clever_format([macs, params], "%.3f")
@@ -249,7 +252,7 @@ class EarlyStopping:
         self.counter = 0
         self.best_score = None
         self.early_stop = False
-        self.val_loss_min = np.Inf
+        self.val_loss_min = np.inf
         self.delta = delta
         self.trace_func = trace_func
 
@@ -285,7 +288,7 @@ def save_checkpoint(state: dict, is_best: bool, save_dir: str, name: str):
     filepath = os.path.join(save_dir, f"{name}.pth")
     if not os.path.exists(save_dir):
         print(f"Checkpoint Directory does not exist! Making directory {save_dir}!\n")
-        os.mkdir(save_dir)
+        os.makedirs(save_dir)
     else:
         print(f"Checkpoint Directory exists! Saving {name} in {save_dir}!\n")
     torch.save(state, filepath)
@@ -301,8 +304,8 @@ def load_checkpoint(save: str, device: str):
         device: (str) map location
     """
     if not os.path.exists(save):
-        raise f"File doesn't exist {save}"
-    return torch.load(save, map_location=device)
+        raise FileNotFoundError(f"File doesn't exist {save}")
+    return torch.load(save, map_location=device, weights_only=False)
 
 
 @torch.no_grad()
@@ -372,3 +375,24 @@ def get_activation(activation, name):
         activation[name] = output.detach()
 
     return hook
+
+
+@torch.no_grad()
+def collapse_metrics(z: torch.Tensor) -> dict:
+    """Diagnostics for representation collapse of a (B, D) batch of embeddings
+
+    std: mean per-dimension std (-> 0 under complete collapse)
+    rank: RankMe effective rank, exp of the entropy of the normalized singular values (-> 1 under dimensional collapse)
+    cos: mean cosine similarity between different samples (-> 1 when all samples map to the same direction)
+    """
+    z = z.detach().float()
+    s = torch.linalg.svdvals(z)
+    p = s / (s.sum() + 1e-7) + 1e-7
+    zn = nn.functional.normalize(z, dim=-1)
+    sim = zn @ zn.T
+    B = z.size(0)
+    return {
+        "std": z.std(dim=0).mean().item(),
+        "rank": torch.exp(-(p * p.log()).sum()).item(),
+        "cos": ((sim.sum() - sim.diagonal().sum()) / (B * (B - 1))).item(),
+    }

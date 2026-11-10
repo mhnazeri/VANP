@@ -1,28 +1,40 @@
 # Training parameters
 train_params:
-  debug: True # use during development
-  epochs: 200
+  debug: false # use during development (trains on 2 batches and disables the logger)
+  epochs: 60
   seed: 1372 # fixing random seed
-  device: cuda:0 # device name, values: "cpu" or "cuda:x" where 'x' is gpu index, or "cuda:a" to use all GPUs
+  device: cuda # "cpu" or "cuda"; GPUs are selected by `accelerate launch` (see run.sh)
+  mixed_precision: bf16 # options: 'no', 'bf16'
+  sync_bn: True # use SyncBatchNorm in the pretext model when training on multiple GPUs
   optimizer: adamw
-  save_every: 100
+  save_every: 10
   grad_clipping: 1.0 # set to zero to disable grad clipping
-  start_saving_best: 50 # start epoch of saving best model
-  visualize_every: 1
-  unfreeze_after: 1  # unfreeze action backbone
+  start_saving_best: 10 # start epoch of saving best model
+  visualize_every: 1 # visualizations are logged to comet and saved under <checkpoint dir>/visualizations
+  visualize_samples: 8 # number of fixed validation samples, tracked across epochs (Grad-CAM, trajectories)
+  visualize_history: 8 # max number of epochs shown side by side in the per-sample history figures
+  embedding_samples: 512 # fixed validation samples for the embedding analysis (spectrum, PCA, kNN trajectory R2)
+  knn_k: 10 # neighbors for the kNN trajectory R2
+  diagnostics_every: 50 # log collapse diagnostics (std, effective rank, cosine similarity) every n iterations
+  unfreeze_after: 0  # unfreeze the action backbone at this epoch if freeze_action_backbone is True (0 never unfreezes)
   base_lr: 0.2
   loss: vicreg # for pretext task Options: vicreg, barlow
   loss_type_dt: mse # Options: ['mse', 'mse+'] (for downstream task)
   temp_loss_lambda: 0.3 # weighting the temporal loss
   loss_lambda: 0.7 # weight for effectiveness of each term in pretext loss
+  action_loss_ramp_epochs: 0 # linearly ramp the action term in over this many epochs (0 disables)
+  warmup_epochs: 5 # linear learning rate warmup of the pretext optimizer, then cosine decay
+  min_lr_ratio: 0.01 # final learning rate = adamw.lr * min_lr_ratio
   train_dt: 10 # train downstream task every train_dt epochs
-  accumulation_steps: 64 # multiplied by batch_size to increase batch_size without using memory
+  dt_epochs: 10 # number of epochs to train the downstream probe each time
+  accumulation_steps: 2 # gradient accumulation; note VICReg batch statistics still use the per-step batch
+  vw_scaling_factor: 1.0 # scaling of the angular velocity if action_type is 'vw'
 
 # Logger parameters
 logger:
-  workspace: General # workspace name
+  workspace: mhnazeri # workspace name
   project: VANP # project name
-  experiment_name: exp11 # name of the experiment
+  experiment_name: exp15 # name of the experiment
   tags: "train"
   resume: False # (boolean) whether to resume training or not
   online: True # (boolean) whether to store logs online or not
@@ -38,35 +50,81 @@ logger:
 # Dataloader parameters
 dataloader:
   num_workers: 16 # Allowing multi-processing
-  batch_size: 128
+  batch_size: 64 # per GPU; VICReg statistics are computed over the batch gathered from all GPUs
   shuffle: True # whether to shuffle data or not
   pin_memory: True # use pageable memory or pinned memory (https://developer.nvidia.com/blog/how-optimize-data-transfers-cuda-cc/)
 
 # Train dataset parameters
 dataset:
-  root: Data/Train/samples.pkl # samples.pkl directory
-  train: True # train data
+  # dataset folders: root/<dataset_name>/<trajectory>/{*.pkl, rgb/<int>.jpg} or root/<trajectory>/...
+  # each root caches its trajectories in a pickle (vanp_cache_*.pkl) the first time it is read
+  root:
+    - /projects/RobotiXX/mohammad/hydra_train
+  train: True # train data (enables the augmentations)
+  cache_dir: null # where to write the trajectory caches; null writes them inside each root
+  split: all # 'all', 'train' or 'val' (split by trajectory, per dataset); use 'all' when val has its own folders
+  val_ratio: 0.2 # share of the trajectories used for validation when split is 'train' or 'val'
+  split_seed: 0
+  obs_len: ${model.obs_len}
+  pred_len: ${model.pred_len}
+  original_data_frequency_hz: 4 # frame rate of the parsed data
+  sampling_frequency_hz: 4 # frame rate used for training (the data is sub-sampled)
+  sample_stride: 1 # stride between consecutive windows of a trajectory
+  max_step_m: 5.0 # windows with a larger step between two frames are localization glitches and are dropped
   metric_waypoint_spacing: 1.0
   only_non_linear: False  # whether to train on non-linear trajectories or not
+  linear_threshold: 0.03 # minimum quadratic-fit residual of the future path to count as non-linear
+  min_travel: 0.5 # drop samples whose future path is shorter than this in meters (static sequences); 0 disables
+  future_frame_idx: 12 # which future frame is the vision target; 12 is 3 seconds at 4Hz
+  goal_max_dist: 10.0 # meters, scales the goal distance of the downstream task
   resize:
-    - 98 # height
-    - 126 # width
+    - 160 # height
+    - 208 # width
+  augment: # applied consistently to all frames of a clip; flips are mirrored on the actions
+    scale: [0.6, 1.0] # RandomResizedCrop area range
+    ratio_jitter: 0.1 # crop aspect ratio within +-10% of the native one
+    flip_p: 0.5
+    jitter: [0.4, 0.4, 0.2, 0.1] # brightness, contrast, saturation, hue
+    jitter_p: 0.8
+    grayscale_p: 0.2
+    autocontrast_p: 0.2
+    blur_p: 0.2
+    solarize_p: 0.0
 
 # Validation dataset parameters/ only change parameters that are different from train data
 val_dataset:
-  root: Data/Val/samples.pkl # samples.pkl directory
+  root: /projects/RobotiXX/mohammad/hydra_test # use other folders (and split: all) for a separate validation set
   train: False
+  cache_dir: ${dataset.cache_dir}
+  split: all # 'val' only when sharing the training folders (with dataset.split: train)
+  val_ratio: ${dataset.val_ratio}
+  split_seed: ${dataset.split_seed}
+  obs_len: ${model.obs_len}
+  pred_len: ${model.pred_len}
+  original_data_frequency_hz: ${dataset.original_data_frequency_hz}
+  sampling_frequency_hz: ${dataset.sampling_frequency_hz}
+  sample_stride: ${dataset.sample_stride}
+  max_step_m: ${dataset.max_step_m}
   metric_waypoint_spacing: ${dataset.metric_waypoint_spacing}
   only_non_linear: False  # whether to train on non-linear trajectories or not
+  linear_threshold: ${dataset.linear_threshold}
+  min_travel: ${dataset.min_travel}
+  future_frame_idx: ${dataset.future_frame_idx}
+  goal_max_dist: ${dataset.goal_max_dist}
   resize:
     - ${dataset.resize[0]} # height
     - ${dataset.resize[1]} # width
 
 
+# Training sampler: rebalances samples by heading change so turning samples are not drowned by straight ones
+sampler:
+  balance_power: 0.5 # 0 is uniform sampling (shuffle), 1 fully balances the heading-change bins
+  n_bins: 10
+
 # directories
 directory:
   model_name: "vanp18_exp11" # file name for saved model
-  save: VANP/checkpoint/pretext
+  save: /projects/RobotiXX/mohammad/VANP/checkpoint/pretext
   load: ""
 
 # models parameters
@@ -74,24 +132,23 @@ model:
   action_encoder_type: attn # Encoder can be either 'vae' for VariationalAutoEncoder, 'attn' for self-attention, 'mlp' for mlp
   action_type: xy # whether to use low-level actions 'vw' or future poses 'xy'. options: ['vw', 'xy']
   action_backbone_weights: null # /home/robotixx/Projects/VAM/VAM/checkpoint/action_encoder/exp7-registers--attn-xy-01-11-12-42/exp7-registers--attn-xy-01-11-12-42-E30.pth # weights address
-  freeze_action_backbone: False # whether to freeze the weights during training or not
+  freeze_action_backbone: False # whether to freeze the weights during training or not (see unfreeze_after)
   pred_len: 20 # future observation length
   obs_len: 6 # observation length
   action_size: 2 # action space dim
   feature_size: 512
   projection_dim: 1024 #8192
   hidden_dim: 1024 #8192
-  lamda: 0.0051  # for barlow loss
   n_registers: 4 # number of registers for transformer
   nhead: 4 # number of heads for transformer
   num_layers: 4 # number of layers for transformer
-  corr_neg_one: False # inspired by HSIC encouraging off_diag to be negative ones
+  dropout: 0.1 # dropout of the pretext transformer
   attn: # for action head
-    context_size: 128 # d_model for the transformer
+    context_size: 384 # d_model for the transformer
     nhead: 4 # number of heads for mha (if aggregation is attn)
     d_hid: 1024 # dimensionality of the hidden layers
     num_layers: 4  # the number of sub-encoder-layers in the encoder
-    dropout: 0.4  # dropout rate
+    dropout: 0.1  # dropout rate
     n_registers: 4  # the number of registers
   img_backbone:
     name: resnet50 # options = ['dino', 'efficientnet_b0', 'resnet18', 'resnet34', 'resnet50']
@@ -138,18 +195,17 @@ model_downstream:
 
 barlow_loss:
   lamda: 0.0051
-  corr_neg_one: False
-  projection_dim: 512
+  corr_neg_one: False # inspired by HSIC encouraging off_diag to be negative ones
 
-vicreg_loss:
+vicreg_loss: # defaults of the VICReg paper; the std term is what prevents collapse
   sim_coeff: 25.0
-  std_coeff: 0.5
-  cov_coeff: 25.0
+  std_coeff: 25.0
+  cov_coeff: 1.0
 # model initializer
 init_model:
   method: "kaiming_normal" # kaiming_normal, kaiming_uniform, normal, uniform, xavier_normal, xavier_uniform
-  mean: 0.01 # mean of normal distribution
-  std: 0.7 # standard deviation for normal distribution
+  mean: 0.0 # mean of normal distribution
+  std: 0.02 # standard deviation for normal distribution
   low: 0.0 # minimum threshold for uniform distribution
   high: 1.0 # maximum threshold for uniform distribution
   mode: "fan_in" # either 'fan_in' (default) or 'fan_out'. Choosing 'fan_in' preserves the magnitude of the variance of the weights in the forward pass. Choosing 'fan_out' preserves the magnitudes in the backwards pass.

@@ -1,0 +1,28 @@
+# ==========================================
+# VANP Deployment Configuration
+# ==========================================
+# Merged with deployment/conf/robots/<robot>.yaml (platform limits, extrinsics, topics).
+# The model architecture, image size, obs_len/pred_len and frame rate are read from the config stored in the checkpoint.
+
+deployment:
+  checkpoint: VANP/checkpoint/VANP.pth
+  device: cuda
+  odom_frame: robot/odom
+  goal_tolerance: 0.50      # meters to a waypoint to switch to the next one (or stop at the last)
+  attention_ema: 0.0        # temporal smoothing of the attention map (0: off, 0.5: strong)
+  attention_alpha: 0.45     # opacity of the heatmap over the camera image
+
+  waypoints:                # [x, y(, yaw)] in the odom frame, visited in order
+    - pose: [1.5400596, -2.4876537, 0.0]
+    - pose: [5.5, 0.3, 0.0]
+
+pure_pursuit:
+  Kp_v: 1.2
+  Kp_w: 2.5
+  lookahead_dist: 0.40  # keep small (0.3 - 0.5) to track curves without corner cutting
+  rate: 50              # Hz
+
+ros:
+  publishers:
+    vanp_attention: '/vanp/attention'
+    vanp_projected_trajectory_image: '/vanp/projected_trajectory_image'

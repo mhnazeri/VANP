@@ -57,19 +57,20 @@ class EndToEnd(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.obs_len == len(past_frames)
         bsz = goal.size(0)
-        enc_goal = self.goal_encoder(goal.view(bsz, -1)).unsqueeze(1)
-        imgs = torch.stack(
-            [self.image_compressor(self.image_encoder(frame)) for frame in past_frames],
-            dim=1,
-        )  # (B, T, L)
+        imgs = self.image_compressor(self.image_encoder(torch.cat(list(past_frames), dim=0)))
+        imgs = imgs.view(len(past_frames), bsz, -1).transpose(0, 1)  # (B, T, L)
+        return self.forward_embeddings(imgs, goal)
 
+    def forward_embeddings(self, imgs: torch.Tensor, goal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Policy from the (B, T, L) frame embeddings (after the image compressor) and the goal"""
+        bsz = goal.size(0)
+        enc_goal = self.goal_encoder(goal.view(bsz, -1)).unsqueeze(1)
         z = torch.cat([imgs, enc_goal], dim=1)  # concat along T dim
         actions, temp_distance = self.controller(z)
         actions = actions.view(bsz, self.pred_len, self.action_size)
 
         if self.action_type == "xy":
-            actions[:, :, :2] = torch.cumsum(
-                actions[:, :, :2], dim=1
-            )  # convert deltas to positions
+            # convert deltas to positions
+            actions = torch.cat([torch.cumsum(actions[:, :, :2], dim=1), actions[:, :, 2:]], dim=-1)
 
         return actions, temp_distance
