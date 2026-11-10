@@ -2,6 +2,8 @@ from pathlib import Path
 from datetime import datetime
 import sys
 import argparse
+import json
+import math
 from functools import partial
 import copy
 
@@ -17,29 +19,28 @@ import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 
-# import seaborn as sns
 from tqdm import tqdm
 import torch
-from torchvision import models
-from torchvision.utils import make_grid
-from torch.utils.data import DataLoader, Subset
+import torch.nn.functional as F
+from torchvision.utils import make_grid, save_image
+from torch.utils.data import DataLoader, Subset, WeightedRandomSampler, default_collate
+from accelerate import Accelerator
+from accelerate.utils import DistributedDataParallelKwargs, set_seed
+from omegaconf import OmegaConf
 from icecream import ic, install
 
-from model.pretext_model import PretextModel
-from model.autoencoder import Autoencoder, Transformer
-from VANP.model.policynet import TransformerPolicy, PoolingPolicy, MLPPolicy
-from model.model import EndToEnd
-from model.dataloader import SocialNavDataset
+from VANP.model.builder import build_models
+from VANP.model.policynet import TransformerPolicy
+from model.dataloader import SocialNavDataset, IMAGENET_MEAN, IMAGENET_STD
 from utils.nn import (
     check_grad_norm,
     save_checkpoint,
     load_checkpoint,
-    init_weights,
-    make_mlp,
-    get_activation,
+    collapse_metrics,
 )
 from utils.helpers import get_conf, timeit
 from utils.loss import EndToEndLoss, barlow_loss, vicreg_loss
+from utils import visualization as viz
 
 
 class Learner:
@@ -52,6 +53,17 @@ class Learner:
         self.cfg.directory.save = str(
             Path(self.cfg.directory.save) / self.cfg.directory.model_name
         )
+        assert self.cfg.train_params.mixed_precision in ("no", "bf16"), "mixed_precision can be either 'no' or 'bf16'"
+        # Accelerate handles the device, multi-GPU (DDP), mixed precision and gradient accumulation
+        self.accelerator = Accelerator(
+            cpu=self.cfg.train_params.device == "cpu",
+            mixed_precision=self.cfg.train_params.mixed_precision,
+            gradient_accumulation_steps=self.cfg.train_params.accumulation_steps,
+            # the reconstruction head of the action encoder is not used by the pretext loss
+            kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
+        )
+        self.device = self.accelerator.device
+        self.is_main = self.accelerator.is_main_process
         if self.cfg.train_params.debug:
             install()
             ic.enable()
@@ -60,14 +72,17 @@ class Learner:
             self.cfg.logger.disabled = True
         else:
             ic.disable()
-            torch.autograd.set_detect_anomaly(True)
-            matplotlib.use("Agg")
+        matplotlib.use("Agg")
         self.logger = self.init_logger(self.cfg.logger)
-        self.device = self.init_device()
+        # the config as loaded (build_models edits self.cfg in place); stored in the checkpoints
+        self.raw_cfg = copy.deepcopy(self.cfg)
+        # checkpoints, visualizations, metric logs and the config all live in the checkpoint directory
+        self.viz_dir = Path(self.cfg.directory.save) / "visualizations"
+        if self.is_main:
+            self.viz_dir.mkdir(parents=True, exist_ok=True)
+            OmegaConf.save(self.cfg, Path(self.cfg.directory.save) / "config.yaml")
         # fix the seed for reproducibility
-        torch.random.manual_seed(self.cfg.train_params.seed)
-        torch.cuda.manual_seed(self.cfg.train_params.seed)
-        torch.cuda.manual_seed_all(self.cfg.train_params.seed)
+        set_seed(self.cfg.train_params.seed)
         torch.backends.cudnn.benchmark = True
         # creating dataset interface and dataloader for trained data
         self.data, self.val_data = self.init_dataloader()
@@ -75,26 +90,22 @@ class Learner:
         self.model, self.pretext_model = self.init_model(self.cfg.model)
         self.update_weights()
         self.logger.log_code(folder="./VANP/model")
-        watch(self.pretext_model, log_step_interval=100)
-        num_params = [x.numel() for x in self.model.parameters()]
-        trainable_params = [
-            x.numel() for x in self.model.parameters() if x.requires_grad
-        ]
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - Number of parameters: {sum(num_params) / 1e6:.2f}M")
-        print(
-            f"{datetime.now():%Y-%m-%d %H:%M:%S} - Number of trainable parameters: {sum(trainable_params) / 1e6:.2f}M"
+        # if self.is_main:
+        #     watch(self.pretext_model, log_step_interval=100)
+        num_params = [x.numel() for x in self.pretext_model.parameters()]
+        trainable_params = [x.numel() for x in self.model.parameters() if x.requires_grad]
+        self.accelerator.print(
+            f"{datetime.now():%Y-%m-%d %H:%M:%S} - Number of pretext parameters: {sum(num_params) / 1e6:.2f}M"
         )
-        # initialize the optimizer
-        ## remove duplicate terms
-        params = set(self.model.parameters()) | set(self.pretext_model.parameters())
-        self.optimizer = torch.optim.AdamW(
-            # list(self.model.parameters()) + list(self.pretext_model.parameters()),
-            filter(lambda p: p.requires_grad, self.pretext_model.parameters()),
-            **self.cfg.adamw)
+        self.accelerator.print(
+            f"{datetime.now():%Y-%m-%d %H:%M:%S} - Number of trainable downstream parameters: {sum(trainable_params) / 1e6:.2f}M"
+        )
+        # initialize the optimizers. The pretext optimizer owns every pretext parameter (the visual encoder included);
+        # frozen parts simply receive no gradient. The downstream optimizer only owns the unfrozen probe parameters.
+        self.optimizer = torch.optim.AdamW(self.pretext_model.parameters(), **self.cfg.adamw)
         self.optimizer_dt = torch.optim.SGD(
-            # list(self.model.parameters()) + list(self.pretext_model.parameters()),
-            filter(lambda p: p.requires_grad, self.model.parameters()),
-            **self.cfg.sgd)
+            [p for p in self.model.parameters() if p.requires_grad], **self.cfg.sgd
+        )
         # criterion
         self.criterion = (
             partial(barlow_loss, **self.cfg.barlow_loss)
@@ -104,10 +115,14 @@ class Learner:
         self.criterion_dt = EndToEndLoss(
             self.cfg.train_params.loss_type_dt, self.cfg.train_params.temp_loss_lambda
         )
-        # initialize the learning rate scheduler
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer_dt, T_max=self.cfg.train_params.epochs
+        # the downstream optimizer is not prepared: its steps must not be skipped by the pretext gradient accumulation
+        self.pretext_model, self.model, self.optimizer, self.data, self.val_data = self.accelerator.prepare(
+            self.pretext_model, self.model, self.optimizer, self.data, self.val_data
         )
+        # learning rate schedule of the pretext task (linear warmup + cosine decay), stepped per optimizer step
+        self.steps_per_epoch = math.ceil(len(self.data) / self.cfg.train_params.accumulation_steps)
+        self.total_steps = self.steps_per_epoch * self.cfg.train_params.epochs
+        self.warmup_steps = self.steps_per_epoch * self.cfg.train_params.warmup_epochs
         # if resuming, load the checkpoint
         self.if_resume()
 
@@ -116,102 +131,44 @@ class Learner:
 
         while self.epoch <= self.cfg.train_params.epochs:
             running_loss = []
+            pretext_model = self.accelerator.unwrap_model(self.pretext_model)
 
             # unfreeze the weights
-            if self.cfg.train_params.unfreeze_after == self.epoch:
-                print(
-                    f"{datetime.now():%Y-%m-%d %H:%M:%S} - UNFREEZING action encoder!"
-                )
-                for (
-                    name,
-                    child,
-                ) in self.pretext_model.action_backbone.named_parameters():
-                    child.requires_grad_(True)
-                self.pretext_model.action_backbone.train()
-            self.pretext_model.requires_grad_(
-                True
-            )  # making sure the weights are updating
+            if (
+                pretext_model.freeze_action_backbone
+                and self.cfg.train_params.unfreeze_after > 0
+                and self.epoch >= self.cfg.train_params.unfreeze_after
+            ):
+                self.accelerator.print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - UNFREEZING action encoder!")
+                pretext_model.freeze_action_backbone = False
             self.pretext_model.train()
             bar = tqdm(
                 self.data,
                 desc=f"Epoch {self.epoch:03}/{self.cfg.train_params.epochs:03}, training: ",
+                disable=not self.is_main,
             )
             for data in bar:
                 self.iteration += 1
                 with self.logger.train():
-                    (loss, repr_loss, std_loss, cov_loss,grad_norm), t_train = (
-                        self.forward_batch(data)
-                    )
-                    t_train /= self.data.batch_size
+                    (loss, terms, grad_norm, out), t_train = self.forward_batch(data)
+                    t_train /= self.cfg.dataloader.batch_size
                     running_loss.append(loss)
 
-                    bar.set_postfix(
-                        loss=loss,
-                        Grad_Norm=grad_norm,
-                        Time=t_train,
-                        repr_loss=repr_loss,
-                        std_loss=std_loss,
-                        cov_loss=cov_loss
-                    )
-
-                    self.logger.log_metrics(
-                        {
-                            "batch_loss": loss,
-                            "grad_norm": grad_norm,
-                            "repr_loss": repr_loss,
-                            "std_loss": std_loss,
-                            "cov_loss": cov_loss
-                        },
-                        epoch=self.epoch,
-                        step=self.iteration,
-                    )
-            # update learning rate
-            # self.scheduler.step()
-            if self.epoch % self.cfg.train_params.visualize_every == 0:
-                with torch.no_grad():
-                    self.pretext_model.eval()
-                    activation = {}
-                    self.pretext_model.img_backbone.layer4[-1].relu.register_forward_hook(
-                        get_activation(activation, "conv3")
-                    )
-                    past_frames = [x.to(self.device) for x in data["past_frames"]]
-                    _ = self.pretext_model.img_backbone(past_frames[-1])
-                    for idx in range(data["future_positions"].size(0) // 10):
-                        attentions = activation["conv3"][idx].unsqueeze(0).detach()
-                        attentions = np.mean(
-                            torch.nn.functional.interpolate(
-                                attentions, scale_factor=(data['original_frame'][idx].shape[-3]/attentions.shape[-2], data['original_frame'][idx].shape[-2]/attentions.shape[-1]), mode="bicubic"
-                            )
-                            .squeeze()
-                            .cpu()
-                            .numpy(),
-                            axis=0,
-                        )
-
-                        plt.imshow(data["original_frame"][idx].cpu())
-                        plt.imshow(attentions, alpha=0.6, cmap="hot")
-                        plt.axis("off")
-                        self.logger.log_figure(
-                            f"sample_E{self.epoch:03}|S{idx:03}_image",
-                            plt,
-                            step=self.iteration,
-                        )
-                        plt.clf()
-                        plt.close()
-                        full_images = list(img[idx] for img in data["past_frames"])
-                        full_images.append(data["future_frame"][idx])
-                        full_images = make_grid(full_images)
-                        self.logger.log_image(
-                            full_images,
-                            name=f"sample_E{self.epoch:03}|S{idx:03}_fullimage",
-                            step=self.iteration,
-                            image_channels="first",
-                        )
+                    bar.set_postfix(loss=loss, Grad_Norm=grad_norm, Time=t_train, **terms)
+                    metrics = {"batch_loss": loss, "lr": self.optimizer.param_groups[0]["lr"], **terms}
+                    if grad_norm is not None:
+                        metrics["grad_norm"] = grad_norm
+                    if self.iteration % self.cfg.train_params.diagnostics_every == 0:
+                        # collapse diagnostics on the local batch
+                        for name in ("img_embed", "ctx", "img_z", "action_z"):
+                            for key, value in collapse_metrics(out[name]).items():
+                                metrics[f"{key}_{name}"] = value
+                    self.logger.log_metrics(metrics, epoch=self.epoch, step=self.iteration)
 
             bar.close()
             # average loss for an epoch
             self.e_loss.append(np.mean(running_loss))  # epoch loss
-            print(
+            self.accelerator.print(
                 f"{datetime.now():%Y-%m-%d %H:%M:%S} Epoch {self.epoch:03}, "
                 + f"Iteration {self.iteration:05} summary: train Loss: {self.e_loss[-1]:.2f}"
             )
@@ -223,23 +180,31 @@ class Learner:
                 epoch=self.epoch,
                 step=self.iteration,
             )
+            # everything measured this epoch; stored in metrics_history.json and in checkpoints.json
+            record = {
+                "epoch": self.epoch,
+                "iteration": self.iteration,
+                "train_loss": self.e_loss[-1],
+                "lr": self.optimizer.param_groups[0]["lr"],
+            }
+            save_now, is_best = False, False
 
             # train downstream task every train_dt epochs
             if self.epoch % self.cfg.train_params.train_dt == 0:
                 # update the model
                 self.update_weights()
-                self.model.train()
-                for i in range(10):  # train downstream head for 10 epochs
+                for i in range(self.cfg.train_params.dt_epochs):  # train downstream head
                     # load data again
                     bar = tqdm(
                         self.data,
                         desc=f"Epoch {self.epoch:03}/{self.cfg.train_params.epochs:03}, training downstream: ",
+                        disable=not self.is_main,
                     )
                     running_loss_dt = []
                     for data in bar:
                         self.iteration += 1
                         (loss, grad_norm), t_train = self.forward_batch_dt(data)
-                        t_train /= self.data.batch_size
+                        t_train /= self.cfg.dataloader.batch_size
                         running_loss_dt.append(loss)
 
                         bar.set_postfix(
@@ -262,7 +227,7 @@ class Learner:
 
                 # average downstream loss for an epoch
                 self.e_loss_dt.append(np.mean(running_loss_dt))  # epoch loss
-                print(
+                self.accelerator.print(
                     f"{datetime.now():%Y-%m-%d %H:%M:%S} Epoch {self.epoch:03}, "
                     + f"Iteration {self.iteration:05} summary: "
                     + f"Val loss3s: {val_loss3s:.2f}"
@@ -281,140 +246,127 @@ class Learner:
                     step=self.iteration,
                 )
 
-                if self.epoch % self.cfg.train_params.save_every == 0 or (
-                    self.e_loss_dt[-1] <= self.best
-                    and self.epoch >= self.cfg.train_params.start_saving_best
-                ):
-                    self.save()
+                record.update(
+                    {"train_lossDT": self.e_loss_dt[-1], "val_loss3s": val_loss3s, "val_loss5s": val_loss5s}
+                )
+                is_best = val_loss5s < self.best and self.epoch >= self.cfg.train_params.start_saving_best
+                if is_best:
+                    self.best = val_loss5s
+                save_now = self.epoch % self.cfg.train_params.save_every == 0 or is_best
+
+            if self.epoch % self.cfg.train_params.visualize_every == 0 and self.is_main:
+                self.visualize(data, record)
+            if self.is_main:
+                self.history.append(record)
+                self.write_history()
+            if save_now:
+                self.save(is_best=is_best, record=record)
 
             self.epoch += 1
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - Training is DONE!")
+        self.accelerator.print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - Training is DONE!")
+        self.accelerator.end_training()
 
-    @timeit
-    def forward_batch(self, data):
-        """Forward pass of a batch"""
-        self.pretext_model.train()
-        # move data to device
-
-        past_frames = [x.to(self.device) for x in data["past_frames"]]
-        future_frame = data["future_frame"].to(device=self.device)
-        # select action type
+    def get_future_actions(self, data) -> torch.Tensor:
+        """Returns the future actions in the format selected by the config (B, pred_len, action_size)"""
         if self.cfg.model.action_type == "vw":
-            future_actions = data["future_vw"].to(device=self.device)
+            future_actions = data["future_vw"].to(device=self.device).clone()
             future_actions[:, :, 1] = (
                 future_actions[:, :, 1] * self.cfg.train_params.vw_scaling_factor
             )
         elif self.cfg.model.action_type == "xy":
             future_actions = data["future_positions"].to(device=self.device)
+            future_yaw = data["future_yaw"].to(device=self.device).unsqueeze(-1)
             if self.cfg.model.action_size == 3:
-                future_actions = torch.cat(
-                    [
-                        future_actions,
-                        data["future_yaw"].to(device=self.device).unsqueeze(-1),
-                    ],
-                    dim=-1,
-                )
+                future_actions = torch.cat([future_actions, future_yaw], dim=-1)
             elif self.cfg.model.action_size == 4:
-                future_actions = torch.cat(
-                    [
-                        future_actions,
-                        torch.sin(data["future_yaw"])
-                        .to(device=self.device)
-                        .unsqueeze(-1),
-                        torch.cos(data["future_yaw"])
-                        .to(device=self.device)
-                        .unsqueeze(-1),
-                    ],
-                    dim=-1,
-                )
+                future_actions = torch.cat([future_actions, torch.sin(future_yaw), torch.cos(future_yaw)], dim=-1)
+        return future_actions
 
-        if self.cfg.model.action_encoder_type in "mlp":
-            future_actions = future_actions.view(future_actions.shape[0], -1)
+    def normalize_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        """Standardizes the first two action dims with the training set statistics (input to the action encoder)"""
+        return torch.cat([(actions[..., :2] - self.action_mean) / self.action_std, actions[..., 2:]], dim=-1)
 
-        # forward, backward
-        _, img_z, action_z, future_frame_z = self.pretext_model(
-            past_frames, future_frame, future_actions
-        )
-        loss_vision, (repr_loss, std_loss, cov_loss) = self.criterion(img_z, future_frame_z)
-        loss_action, (repr_loss_a, std_loss_a, cov_loss_a) = self.criterion(img_z, action_z)
-        loss = (
-            self.cfg.train_params.loss_lambda * loss_vision
-            + (1 - self.cfg.train_params.loss_lambda) * loss_action
-        )
-        
-        loss.backward()
-        # gradient clipping
-        if self.cfg.train_params.grad_clipping > 0:
-            torch.nn.utils.clip_grad_norm_(
-                self.pretext_model.parameters(), self.cfg.train_params.grad_clipping
-            )
-        # update
-        if (self.iteration + 1) % self.cfg.train_params.accumulation_steps == 0:
+    def adjust_learning_rate(self):
+        """Linear warmup followed by cosine decay, per optimizer step"""
+        base_lr = self.cfg.adamw.lr
+        if self.opt_step < self.warmup_steps:
+            lr = base_lr * (self.opt_step + 1) / self.warmup_steps
+        else:
+            progress = (self.opt_step - self.warmup_steps) / max(1, self.total_steps - self.warmup_steps)
+            min_lr = base_lr * self.cfg.train_params.min_lr_ratio
+            lr = min_lr + 0.5 * (base_lr - min_lr) * (1 + math.cos(math.pi * min(1.0, progress)))
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+
+    @timeit
+    def forward_batch(self, data):
+        """Forward pass of a batch"""
+        past_frames = [x.to(self.device, memory_format=torch.channels_last) for x in data["past_frames"]]
+        future_frame = data["future_frame"].to(device=self.device, memory_format=torch.channels_last)
+        future_actions = self.normalize_actions(self.get_future_actions(data))
+        # the action term can be ramped in while the action encoder warms up
+        action_weight = 1 - self.cfg.train_params.loss_lambda
+        if self.cfg.train_params.action_loss_ramp_epochs > 0:
+            action_weight *= min(1.0, self.epoch / self.cfg.train_params.action_loss_ramp_epochs)
+
+        grad_norm = None
+        with self.accelerator.accumulate(self.pretext_model):
+            # forward, backward
+            out = self.pretext_model(past_frames, future_frame, future_actions)
+            loss_vision, terms_v = self.criterion(out["img_z"], out["future_frame_z"])
+            loss_action, terms_a = self.criterion(out["img_z"], out["action_z"])
+            loss = self.cfg.train_params.loss_lambda * loss_vision + action_weight * loss_action
+            # backward divides the loss by the number of accumulation steps
+            self.accelerator.backward(loss)
+            if self.accelerator.sync_gradients:
+                # clip and log only when the accumulated gradient is complete
+                if self.cfg.train_params.grad_clipping > 0:
+                    grad_norm = self.accelerator.clip_grad_norm_(
+                        self.pretext_model.parameters(), self.cfg.train_params.grad_clipping
+                    ).item()
+                else:
+                    grad_norm = check_grad_norm(self.pretext_model)
+                self.adjust_learning_rate()
+                self.opt_step += 1
+            # skipped by accelerate while accumulating
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
 
-        # check grad norm for debugging
-        grad_norm = check_grad_norm(self.pretext_model)
-        return loss.detach().item(), repr_loss.item() + repr_loss_a.item(), std_loss.item() + std_loss_a.item(), cov_loss.item() + cov_loss_a.item(), grad_norm
+        names = ("repr_loss", "std_loss", "cov_loss")
+        terms = {f"{n}_vision": t.item() for n, t in zip(names, terms_v)}
+        terms.update({f"{n}_action": t.item() for n, t in zip(names, terms_a)})
+        out = {k: v.detach() for k, v in out.items()}
+        return loss.detach().item(), terms, grad_norm, out
 
     @timeit
     def forward_batch_dt(self, data):
         """Forward pass of a batch"""
         self.model.train()
+        model = self.accelerator.unwrap_model(self.model)
+        if self.cfg.finetune:
+            # the frozen encoder must not update its BatchNorm statistics either
+            model.image_encoder.eval()
         ## select only the last obs_len frames
-        ic(len(data["past_frames"]))
-        past_frames = [x.to(self.device) for x in data["past_frames"]][
+        past_frames = [x.to(self.device, memory_format=torch.channels_last) for x in data["past_frames"]][
             -self.cfg.model.obs_len :
         ]
         goal_direction = data["goal_direction"].to(device=self.device)
         dt_gt = data["dt"].to(device=self.device)
-        if self.cfg.model.action_type == "vw":
-            future_actions = data["future_vw"].to(device=self.device)
-            future_actions[:, :, 1] = (
-                future_actions[:, :, 1] * self.cfg.train_params.vw_scaling_factor
-            )
-        elif self.cfg.model.action_type == "xy":
-            future_actions = data["future_positions"].to(device=self.device)
-            if self.cfg.model.action_size == 3:
-                future_actions = torch.cat(
-                    [
-                        future_actions,
-                        data["future_yaw"].to(device=self.device).unsqueeze(-1),
-                    ],
-                    dim=-1,
-                )
-            elif self.cfg.model.action_size == 4:
-                future_actions = torch.cat(
-                    [
-                        future_actions,
-                        torch.sin(data["future_yaw"])
-                        .to(device=self.device)
-                        .unsqueeze(-1),
-                        torch.cos(data["future_yaw"])
-                        .to(device=self.device)
-                        .unsqueeze(-1),
-                    ],
-                    dim=-1,
-                )
-        ic(future_actions.size())
-        ic(future_actions[:, :, 0].mean())
-        ic(torch.abs(future_actions[:, :, 1]).mean())
+        future_actions = self.get_future_actions(data)
 
-        action, _ = self.model(past_frames, goal_direction)
-        _, dt = self.model(past_frames, goal_direction)
+        action, dt = self.model(past_frames, goal_direction)
 
         loss = self.criterion_dt(future_actions, action, dt_gt, dt)
-        self.optimizer.zero_grad(set_to_none=True)
+        self.optimizer_dt.zero_grad(set_to_none=True)
         loss.backward()
         # gradient clipping
+        params = [p for p in self.model.parameters() if p.requires_grad]
         if self.cfg.train_params.grad_clipping > 0:
-            torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), self.cfg.train_params.grad_clipping
-            )
+            grad_norm = torch.nn.utils.clip_grad_norm_(params, self.cfg.train_params.grad_clipping).item()
+        else:
+            grad_norm = check_grad_norm(self.model)
         # update
         self.optimizer_dt.step()
-        # check grad norm for debugging
-        grad_norm = check_grad_norm(self.model)
 
         return loss.detach().item(), grad_norm
 
@@ -423,167 +375,191 @@ class Learner:
     def validate(self):
         self.model.eval()
 
-        running_loss3s = []
-        running_loss5s = []
+        errors3s, errors5s = [], []
         bar = tqdm(
             self.val_data,
             desc=f"Epoch {self.epoch:03}/{self.cfg.train_params.epochs:03}, validating",
+            disable=not self.is_main,
         )
-        activation = {}
-        hook_handler = self.model.image_encoder.layer4[-1].relu.register_forward_hook(get_activation(activation, 'conv3'))
         for data in bar:
             # move data to device
-            past_frames = [x.to(self.device) for x in data["past_frames"]][
+            past_frames = [x.to(self.device, memory_format=torch.channels_last) for x in data["past_frames"]][
                 -self.cfg.model.obs_len :
             ]
             goal_direction = data["goal_direction"].to(self.device)
-            if self.cfg.model.action_type == "vw":
-                future_actions = data["future_vw"].to(device=self.device)
-                future_actions[:, :, 1] = (
-                    future_actions[:, :, 1] * self.cfg.train_params.vw_scaling_factor
-                )
-
-            elif self.cfg.model.action_type == "xy":
-                future_actions = data["future_positions"].to(device=self.device)
-                if self.cfg.model.action_size == 3:
-                    future_actions = torch.cat(
-                        [
-                            future_actions,
-                            data["future_yaw"].to(device=self.device).unsqueeze(-1),
-                        ],
-                        dim=-1,
-                    )
-                elif self.cfg.model.action_size == 4:
-                    future_actions = torch.cat(
-                        [
-                            future_actions,
-                            torch.sin(data["future_yaw"])
-                            .to(device=self.device)
-                            .unsqueeze(-1),
-                            torch.cos(data["future_yaw"])
-                            .to(device=self.device)
-                            .unsqueeze(-1),
-                        ],
-                        dim=-1,
-                    )
-            # future_actions = data["future_vw"].to(self.device)
-            ic(future_actions.size())
+            future_actions = self.get_future_actions(data)
             # forward
             pred_actions, _ = self.model(past_frames, goal_direction)
-            # check loss in 5 seconds
-            loss5s = torch.nn.functional.mse_loss(pred_actions, future_actions)
-            # only 3 seconds
-            loss3s = torch.nn.functional.mse_loss(
-                pred_actions[:, :12, :], future_actions[:, :12, :]
-            )
-            running_loss5s.append(loss5s.item())
-            running_loss3s.append(loss3s.item())
-            bar.set_postfix(loss3s=loss3s.item(), loss5s=loss5s.item())
-        hook_handler.remove()
+            pred_actions = pred_actions.float()
+            # check loss in 5 seconds, and only 3 seconds (per sample, gathered across processes)
+            error5s = (pred_actions - future_actions).pow(2).mean(dim=(1, 2))
+            error3s = (pred_actions[:, :12] - future_actions[:, :12]).pow(2).mean(dim=(1, 2))
+            errors5s.append(self.accelerator.gather_for_metrics(error5s))
+            errors3s.append(self.accelerator.gather_for_metrics(error3s))
+            bar.set_postfix(loss3s=error3s.mean().item(), loss5s=error5s.mean().item())
         bar.close()
 
         # average loss
-        loss3s = np.mean(running_loss3s)
-        loss5s = np.mean(running_loss5s)
-        if self.cfg.model.action_type == "vw":
-            pred_actions[:, :, 1] /= self.cfg.train_params.vw_scaling_factor
-            future_actions[:, :, 1] /= self.cfg.train_params.vw_scaling_factor
-        elif self.cfg.model.action_type == "xy":
-            if self.cfg.model.action_size == 4:
-                future_actions[:, :, 2:] = torch.atan2(
-                    torch.sin(data["future_yaw"]).to(device=self.device).unsqueeze_(-1),
-                    torch.cos(data["future_yaw"]).to(device=self.device).unsqueeze_(-1),
-                )
-                pred_actions[:, :, 2:] = torch.atan2(
-                    torch.sin(pred_actions[:, :, 2])
-                    .to(device=self.device)
-                    .unsqueeze_(-1),
-                    torch.cos(pred_actions[:, :, 3])
-                    .to(device=self.device)
-                    .unsqueeze_(-1),
-                )
-
-            # visualize the output
-            for idx in range(past_frames[-1].size(0) // 4):
-                # visualize activations
-                attentions = activation["conv3"][idx].unsqueeze(0).detach()
-                attentions = np.mean(
-                    torch.nn.functional.interpolate(
-                        attentions, scale_factor=(data['original_frame'][idx].shape[-3]/attentions.shape[-2], data['original_frame'][idx].shape[-2]/attentions.shape[-1]), mode="bicubic"
-                    )
-                    .squeeze()
-                    .cpu()
-                    .numpy(),
-                    axis=0,
-                )
-
-                plt.imshow(data["original_frame"][idx])
-                plt.imshow(attentions, alpha=0.6, cmap="hot")
-                plt.axis("off")
-                self.logger.log_figure(
-                    figure_name=f"sample_E{self.epoch:03}|S{idx:03}_img_val",
-                    figure=plt,
-                    step=self.iteration,
-                )
-                plt.clf()
-            plt.close()
-
-        ic(pred_actions.size())
-        ic(future_actions.size())
+        loss3s = torch.cat(errors3s).mean().item()
+        loss5s = torch.cat(errors5s).mean().item()
 
         return loss3s, loss5s
 
-    def init_device(self):
-        """Initializes the device"""
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the device!")
-        is_cuda_available = torch.cuda.is_available()
-        device = self.cfg.train_params.device
+    @torch.no_grad()
+    def embed_validation_subset(self, pretext_model) -> dict:
+        """Embeddings of the fixed validation subset, with the future trajectory and heading change of each sample"""
+        outputs = {k: [] for k in ("img_embed", "ctx", "img_z", "future_positions", "heading")}
+        for data in self.embedding_loader:
+            past_frames = [x.to(self.device, memory_format=torch.channels_last) for x in data["past_frames"]]
+            future_frame = data["future_frame"].to(device=self.device, memory_format=torch.channels_last)
+            actions = self.normalize_actions(self.get_future_actions(data))
+            with self.accelerator.autocast():
+                out = pretext_model(past_frames, future_frame, actions)
+            for name in ("img_embed", "ctx", "img_z"):
+                outputs[name].append(out[name].float().cpu())
+            outputs["future_positions"].append(data["future_positions"].float())
+            outputs["heading"].append(data["future_yaw"][:, -1].float())
+        return {k: torch.cat(v) for k, v in outputs.items()}
 
-        if "cpu" in device:
-            print(f"Performing all the operations on CPU.")
-            return torch.device(device)
+    def visualize(self, train_data, record: dict):
+        """Visualizations on fixed validation samples, so the same images can be compared between epochs.
+        """
+        pretext_model = self.accelerator.unwrap_model(self.pretext_model)
+        pretext_model.eval()
+        epoch_dir = self.viz_dir / f"epoch_{self.epoch:03}"
+        history_dir = self.viz_dir / "history"
+        epoch_dir.mkdir(parents=True, exist_ok=True)
+        history_dir.mkdir(parents=True, exist_ok=True)
+        data = self.viz_batch
+        images = data["original_frame"].numpy()
+        gt = data["future_positions"].numpy()
+        metrics = {}
 
-        elif "cuda" in device:
-            if is_cuda_available:
-                device_idx = device.split(":")[1]
-                if device_idx == "a":
-                    print(
-                        f"Performing all the operations on CUDA; {torch.cuda.device_count()} devices."
-                    )
-                    self.cfg.dataloader.batch_size *= torch.cuda.device_count()
-                    return torch.device(device.split(":")[0])
-                else:
-                    print(f"Performing all the operations on CUDA device {device_idx}.")
-                    return torch.device(device)
-            else:
-                print("CUDA device is not available, falling back to CPU!")
-                return torch.device("cpu")
-        else:
-            raise ValueError(f"Unknown {device}!")
+        # Grad-CAM w.r.t. the vision-action agreement on the fixed samples
+        past_frames = [x.to(self.device) for x in data["past_frames"]]
+        actions = self.normalize_actions(self.get_future_actions(data))
+        cams = pretext_model.gradcam(past_frames, actions).cpu()
+        previous = self.viz_state["cams"][-1][1] if self.viz_state["cams"] else None
+        metrics.update(viz.cam_stats(cams, previous))
+        self.viz_state["cams"].append((self.epoch, cams))
+
+        # predictions of the downstream probe on the same samples, when it was trained this epoch
+        preds = None
+        if "val_loss5s" in record and self.cfg.model.action_type == "xy":
+            model = self.accelerator.unwrap_model(self.model)
+            model.eval()
+            with torch.no_grad():
+                preds, _ = model(past_frames[-self.cfg.model.obs_len :], data["goal_direction"].to(self.device))
+            preds = preds[..., :2].float().cpu().numpy()
+            self.viz_state["preds"].append((self.epoch, preds))
+
+        # collapse and trajectory-information metrics on a larger fixed validation subset
+        embeddings = self.embed_validation_subset(pretext_model)
+        pretext_model.train()
+        spectra = {}
+        for name in ("img_embed", "ctx", "img_z"):
+            metrics.update({f"val_{k}_{name}": v for k, v in collapse_metrics(embeddings[name]).items()})
+            spectra[name] = viz.embedding_spectrum(embeddings[name])
+        for name in ("img_embed", "ctx"):
+            metrics[f"knn_traj_r2_{name}"] = viz.knn_trajectory_r2(
+                embeddings[name], embeddings["future_positions"], self.cfg.train_params.knn_k
+            )
+        self.viz_state["spectra"].append((self.epoch, spectra))
+        record.update(metrics)
+        self.logger.log_metrics(metrics, epoch=self.epoch, step=self.iteration)
+
+        size = images.shape[1:3]
+        figures = {
+            "samples": (viz.samples_figure(images, viz.upsample(cams, size), gt, preds, self.epoch),
+                        epoch_dir / "samples.png"),
+            "embedding_pca": (viz.pca_figure(embeddings["ctx"], embeddings["future_positions"][:, -1, 1].numpy(),
+                                             embeddings["heading"].numpy(), self.epoch), epoch_dir / "pca_ctx.png"),
+            "embedding_spectrum": (viz.spectrum_figure(self.viz_state["spectra"]), self.viz_dir / "spectrum.png"),
+        }
+        for i in range(len(images)):
+            sample_cams = [(e, viz.upsample(c[i : i + 1], size)[0]) for e, c in self.viz_state["cams"]]
+            sample_preds = [(e, p[i]) for e, p in self.viz_state["preds"]]
+            figures[f"history_S{i:03}"] = (
+                viz.history_figure(images[i], sample_cams, gt[i], sample_preds, i,
+                                   self.cfg.train_params.visualize_history),
+                history_dir / f"sample_{i:03}.png",
+            )
+        for name, (fig, path) in figures.items():
+            fig.savefig(path, dpi=110)
+            self.logger.log_figure(figure_name=name, figure=fig, step=self.iteration)
+            plt.close(fig)
+
+        # one augmented training clip (history + future frame), to check the augmentations
+        mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
+        std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
+        clip = [img[0].cpu() for img in train_data["past_frames"]] + [train_data["future_frame"][0].cpu()]
+        clip = make_grid([(img * std + mean).clamp(0, 1) for img in clip])
+        save_image(clip, epoch_dir / "train_clip.png")
+        self.logger.log_image(clip, name="train_clip", step=self.iteration, image_channels="first")
+
+    def write_history(self):
+        """Per-epoch metrics as json, and the training curves as a figure"""
+        directory = Path(self.cfg.directory.save)
+        with (directory / "metrics_history.json").open("w") as f:
+            json.dump(self.history, f, indent=2)
+        fig = viz.curves_figure(self.history)
+        fig.savefig(self.viz_dir / "curves.png", dpi=110)
+        if self.epoch % self.cfg.train_params.visualize_every == 0:
+            self.logger.log_figure(figure_name="training_curves", figure=fig, step=self.iteration)
+        plt.close(fig)
 
     def init_dataloader(self):
         """Initializes the dataloaders"""
-        print(
+        self.accelerator.print(
             f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the train and val dataloaders!"
         )
-        dataset = SocialNavDataset(**self.cfg.dataset)
-        val_dataset = SocialNavDataset(**self.cfg.val_dataset)
+        # the main process builds the datasets first (and writes any missing trajectory cache); the other processes
+        # then read the finished cache instead of racing to write it, and stay quiet
+        with self.accelerator.main_process_first():
+            dataset = SocialNavDataset(**self.cfg.dataset, verbose=self.is_main)
+            val_dataset = SocialNavDataset(**self.cfg.val_dataset, verbose=self.is_main)
+        # statistics to standardize the action encoder input
+        stats = dataset.action_stats()[self.cfg.model.action_type]
+        self.action_mean = torch.as_tensor(stats[0], device=self.device)
+        self.action_std = torch.as_tensor(stats[1], device=self.device)
+        weights = None
+        if self.cfg.sampler.balance_power > 0:
+            weights = dataset.sample_weights(**self.cfg.sampler)
+        # fixed validation samples for visualization, spread over the whole set
+        viz_idx = np.linspace(0, len(val_dataset) - 1, self.cfg.train_params.visualize_samples).astype(int)
+        # only the main process visualizes
+        self.viz_batch = default_collate([val_dataset[i] for i in viz_idx]) if self.is_main else None
+        n_embed = min(self.cfg.train_params.embedding_samples, len(val_dataset))
+        embed_idx = np.linspace(0, len(val_dataset) - 1, n_embed).astype(int).tolist()
+        self.embedding_loader = DataLoader(
+            Subset(val_dataset, embed_idx),
+            batch_size=self.cfg.dataloader.batch_size,
+            num_workers=self.cfg.dataloader.num_workers,
+        )
         # creating dataset interface and dataloader for val data
         if self.cfg.train_params.debug:
-            dataset = Subset(dataset, list(range(self.cfg.dataloader.batch_size * 2)))
-            val_dataset = Subset(
-                val_dataset, list(range(self.cfg.dataloader.batch_size * 2))
-            )
+            n = self.cfg.dataloader.batch_size * 2
+            dataset = Subset(dataset, list(range(min(n, len(dataset)))))
+            val_dataset = Subset(val_dataset, list(range(min(n, len(val_dataset)))))
+            if weights is not None:
+                weights = weights[: len(dataset)]
 
-        data = DataLoader(dataset, **self.cfg.dataloader)
-        self.cfg.dataloader.update({"shuffle": False})  # for val dataloader
-        val_data = DataLoader(val_dataset, **self.cfg.dataloader)
+        loader_cfg = OmegaConf.to_container(self.cfg.dataloader)
+        shuffle = loader_cfg.pop("shuffle")
+        if weights is not None:
+            generator = torch.Generator().manual_seed(self.cfg.train_params.seed)
+            sampler = WeightedRandomSampler(weights, len(dataset), replacement=True, generator=generator)
+            data = DataLoader(dataset, sampler=sampler, drop_last=True, **loader_cfg)
+        else:
+            # drop_last: a tiny last batch breaks the batch statistics of VICReg/Barlow and BatchNorm
+            data = DataLoader(dataset, shuffle=shuffle, drop_last=True, **loader_cfg)
+        val_data = DataLoader(val_dataset, shuffle=False, **loader_cfg)
 
         # log dataset status
         self.logger.log_parameters(
             {"train_len": len(dataset), "val_len": len(val_dataset)}
         )
-        print(
+        self.accelerator.print(
             f"Training consists of {len(dataset)} samples, and validation consists of {len(val_dataset)} samples."
         )
 
@@ -592,18 +568,23 @@ class Learner:
     def if_resume(self):
         if self.cfg.logger.resume:
             # load checkpoint
-            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - LOADING checkpoint!!!")
+            self.accelerator.print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - LOADING checkpoint!!!")
             save_dir = self.cfg.directory.load
             checkpoint = load_checkpoint(save_dir, self.device)
-            self.model.load_state_dict(checkpoint["model"])
+            self.accelerator.unwrap_model(self.pretext_model).load_state_dict(checkpoint["pretext_model"])
+            self.accelerator.unwrap_model(self.model).load_state_dict(checkpoint["e2e_model"])
             self.optimizer.load_state_dict(checkpoint["optimizer"])
-            # self.lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
+            self.optimizer_dt.load_state_dict(checkpoint["optimizer_dt"])
             self.epoch = checkpoint["epoch"] + 1
             self.e_loss = checkpoint["e_loss"]
             self.e_loss_dt = checkpoint["e_loss_dt"]
             self.iteration = checkpoint["iteration"] + 1
+            self.opt_step = checkpoint["opt_step"]
             self.best = checkpoint["best"]
-            print(
+            self.history = checkpoint.get("history", [])
+            self.viz_state = checkpoint.get("viz_state", {"cams": [], "preds": [], "spectra": []})
+            self.checkpoint_log = checkpoint.get("checkpoint_log", [])
+            self.accelerator.print(
                 f"{datetime.now():%Y-%m-%d %H:%M:%S} "
                 + f"LOADING checkpoint was successful, start from epoch {self.epoch}"
                 + f" and loss {self.best}"
@@ -611,15 +592,21 @@ class Learner:
         else:
             self.epoch = 1
             self.iteration = 0
+            self.opt_step = 0
             self.best = np.inf
             self.e_loss = []
             self.e_loss_dt = []
+            self.history = []  # one record of metrics per epoch
+            self.viz_state = {"cams": [], "preds": [], "spectra": []}
+            self.checkpoint_log = []  # metrics of every saved checkpoint
 
         self.logger.set_epoch(self.epoch)
 
     def init_logger(self, cfg):
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the logger!")
+        self.accelerator.print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the logger!")
         logger = None
+        # only the main process logs
+        disabled = cfg.disabled or not self.is_main
         # Check to see if there is a key in environment:
         EXPERIMENT_KEY = cfg.experiment_key
 
@@ -645,6 +632,7 @@ class Learner:
             # 2. Setup the existing experiment to carry on:
             logger = comet_ml.ExistingExperiment(
                 previous_experiment=EXPERIMENT_KEY,
+                disabled=disabled,
                 log_env_details=self.cfg.logger.log_env_details,  # to continue env logging
                 log_env_gpu=True,  # to continue GPU logging
                 log_env_cpu=True,  # to continue CPU logging
@@ -656,14 +644,9 @@ class Learner:
             # self.logger.set_epoch(epoch)
 
         else:
-            # 1. Create the experiment first
-            #    This will use the COMET_EXPERIMENT_KEY if defined in env.
-            #    Otherwise, you could manually set it here. If you don't
-            #    set COMET_EXPERIMENT_KEY, the experiment will get a
-            #    random key!
             if cfg.online:
                 logger = comet_ml.Experiment(
-                    disabled=cfg.disabled,
+                    disabled=disabled,
                     project_name=cfg.project,
                     log_env_details=self.cfg.logger.log_env_details,
                     log_env_gpu=True,  # to continue GPU logging
@@ -674,10 +657,10 @@ class Learner:
                 )
                 logger.set_name(cfg.experiment_name)
                 logger.add_tags(cfg.tags.split())
-                logger.log_parameters(self.cfg)
+                logger.log_parameters(OmegaConf.to_container(self.cfg, resolve=True))
             else:
                 logger = comet_ml.OfflineExperiment(
-                    disabled=cfg.disabled,
+                    disabled=disabled,
                     project_name=cfg.project,
                     offline_directory=cfg.offline_directory,
                     auto_histogram_weight_logging=True,
@@ -687,31 +670,41 @@ class Learner:
                 )
                 logger.set_name(cfg.experiment_name)
                 logger.add_tags(cfg.tags.split())
-                logger.log_parameters(self.cfg)
+                logger.log_parameters(OmegaConf.to_container(self.cfg, resolve=True))
 
         return logger
 
-    def save(self, name=None):
-        model = self.pretext_model
-        if isinstance(self.pretext_model, torch.nn.DataParallel):
-            model = model.module
+    def save(self, name=None, is_best: bool = False, record: dict = None):
+        self.accelerator.wait_for_everyone()
+        if not self.is_main:
+            return
+        model = self.accelerator.unwrap_model(self.pretext_model)
 
         checkpoint = {
             "time": str(datetime.now()),
             "epoch": self.epoch,
             "iteration": self.iteration,
+            "opt_step": self.opt_step,
             "visual_encoder": model.img_backbone.state_dict(),
             "action_encoder": model.action_backbone.state_dict(),
             "transformer_encoder": model.transformer_encoder.state_dict(),
             "img_compressor": model.image_compressor.state_dict(),
             "action_compressor": model.action_compressor.state_dict(),
+            "pretext_model": model.state_dict(),
             "model_name": type(model).__name__,
             "optimizer": self.optimizer.state_dict(),
+            "optimizer_dt": self.optimizer_dt.state_dict(),
             "optimizer_name": type(self.optimizer).__name__,
             "best": self.best,
             "e_loss": self.e_loss,
             "e_loss_dt": self.e_loss_dt,
-            "e2e_model": self.model.state_dict(),
+            "e2e_model": self.accelerator.unwrap_model(self.model).state_dict(),
+            "history": self.history,
+            "viz_state": self.viz_state,
+            "checkpoint_log": self.checkpoint_log,
+            # everything needed to run the model without the training setup (see run_policy_video.py)
+            "config": OmegaConf.to_container(self.raw_cfg, resolve=True),
+            "action_stats": {"mean": self.action_mean.cpu(), "std": self.action_std.cpu()},
         }
 
         if name is None:
@@ -719,172 +712,66 @@ class Learner:
         else:
             save_name = name
 
-        if self.e_loss[-1] < self.best:
-            self.best = self.e_loss[-1]
-            checkpoint["best"] = self.best
-            save_checkpoint(checkpoint, True, self.cfg.directory.save, save_name)
-            if self.cfg.logger.upload_model:
-                # upload only the current checkpoint
-                log_model(self.logger, checkpoint, model_name=save_name)
-        else:
-            save_checkpoint(checkpoint, False, self.cfg.directory.save, save_name)
-            if self.cfg.logger.upload_model:
-                # upload only the current checkpoint
-                log_model(self.logger, checkpoint, model_name=save_name)
+        # log first, so the checkpoint also contains its own entry (used when resuming)
+        self.log_checkpoint(save_name, is_best, record or {})
+        save_checkpoint(checkpoint, is_best, self.cfg.directory.save, save_name)
+        if self.cfg.logger.upload_model:
+            # upload only the current checkpoint
+            log_model(self.logger, checkpoint, model_name=save_name)
+
+    def log_checkpoint(self, save_name: str, is_best: bool, record: dict):
+        entry = {
+            "file": f"{save_name}.pth",
+            "best_copy": f"{save_name}-best.pth" if is_best else None,
+            "best_when_saved": is_best,  # best so far at the time of saving; the overall best is under "best"
+            "saved_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+            **{k: float(v) if isinstance(v, (float, np.floating)) else v for k, v in record.items()},
+        }
+        self.checkpoint_log.append(entry)
+        best = min(
+            (c for c in self.checkpoint_log if c.get("val_loss5s") is not None),
+            key=lambda c: c["val_loss5s"],
+            default=None,
+        )
+        directory = Path(self.cfg.directory.save)
+        with (directory / "checkpoints.json").open("w") as f:
+            json.dump({"best": best, "checkpoints": self.checkpoint_log}, f, indent=2)
+        columns = ("epoch", "train_loss", "train_lossDT", "val_loss3s", "val_loss5s", "val_rank_ctx",
+                   "knn_traj_r2_ctx", "cam_top_fraction")
+        rows = [f"{'file':<60} {'best':<5} " + " ".join(f"{c:>16}" for c in columns)]
+        for c in self.checkpoint_log:
+            values = " ".join(
+                f"{c[k]:>16.4f}" if isinstance(c.get(k), float) else f"{str(c.get(k, '-')):>16}" for k in columns
+            )
+            rows.append(f"{c['file']:<60} {'*' if c is best else '':<5} {values}")
+        (directory / "checkpoints.txt").write_text("\n".join(rows) + "\n")
 
     def init_model(self, cfg):
         """Initializes the model"""
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the model!")
-        # action data encoder
-        if cfg.action_encoder_type == "mlp":
-            cfg.action_backbone.dims.insert(0, cfg.pred_len * cfg.action_size)
-            action_encoder = make_mlp(**cfg.action_backbone)
-            # reverse the dimensions for the decoder
-            cfg.action_backbone.dims = list(reversed(cfg.action_backbone.dims))
-            action_decoder = make_mlp(**cfg.action_backbone)
-            # defining the model
-            model = Autoencoder(action_encoder, action_decoder)
-            if cfg.action_backbone_weights:
-                weights = torch.load(
-                    cfg.action_backbone_weights, map_location=self.device
-                )["model"]
-                model.load_state_dict(weights)
-            action_encoder = model.encoder
-
-        elif cfg.action_encoder_type == "attn":
-            action_encoder = Transformer(
-                n_layers=cfg.attn.num_layers,
-                d_model=cfg.attn.context_size,
-                n_head=cfg.attn.nhead,
-                n_action=cfg.action_size,
-                d_hidden=cfg.attn.d_hid,
-                pred_len=cfg.pred_len,
-                action_type=cfg.action_type,
-                dropout=cfg.attn.dropout,
-                n_registers=cfg.attn.n_registers,
-            ).to(self.device)
-
-            if cfg.action_backbone_weights:
-                weights = torch.load(
-                    cfg.action_backbone_weights, map_location=self.device
-                )["model"]
-                action_encoder.load_state_dict(weights)
-
-        # freeze the weights
-        if cfg.freeze_action_backbone:
-            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - FREEZING action encoder!")
-            for name, child in action_encoder.named_parameters():
-                child.requires_grad_(False)
-            action_encoder.eval()
-
-        if "resnet" in cfg.img_backbone.name.lower():
-            weights = "DEFAULT" if self.cfg.model.img_backbone.pretrained else None
-            print(
-                f"Using {cfg.img_backbone.name.upper()} as image backbone with weights {weights}!"
-            )
-            image_encoder = models.get_model(
-                cfg.img_backbone.name.lower(), weights=weights, zero_init_residual=True
-            ).to(self.device)
-            image_encoder.fc = torch.nn.Identity()
-
-        if not self.cfg.model.img_backbone.pretrained:
-            image_encoder.apply(init_weights(**self.cfg.init_model))
-
-        image_encoder.device = self.device
-        pretext_model = PretextModel(
-            image_encoder,
-            action_encoder,
-            action_encoder_type=cfg.action_encoder_type,
-            feature_size=cfg.feature_size,
-            projection_dim=cfg.projection_dim,
-            hidden_dim=cfg.hidden_dim,
-            lamda=cfg.lamda,
-            corr_neg_one=cfg.corr_neg_one,
-        )
-
-        # local goal encoder
-        self.cfg.model_downstream.goal_encoder.dims.insert(0, 2)  # (x, y) as goal
-        self.cfg.model_downstream.goal_encoder.dims.append(
-            self.cfg.model_downstream.obs_context_size
-        )
-        goal_encoder = make_mlp(**self.cfg.model_downstream.goal_encoder).to(
-            self.device
-        )
-        goal_encoder.apply(init_weights(**self.cfg.init_model))
-        self.cfg.model_downstream.controller.dims.insert(
-            0, self.cfg.model_downstream.obs_context_size
-        )
-        self.cfg.model_downstream.controller.dims.append(
-            self.cfg.model_downstream.action_size * self.cfg.model_downstream.pred_len
-        )
-        controller = make_mlp(**self.cfg.model_downstream.controller).to(self.device)
-        controller.apply(init_weights(**self.cfg.init_model))
-        print(
-            f"Using {self.cfg.model_downstream.image_encoder.name.upper()} as image backbone!"
-        )
-
-        if self.cfg.model_downstream.policy.lower() == "attn":
-            # initialize the transformer policy
-            controller = TransformerPolicy(
-                controller,
-                d_model=self.cfg.model_downstream.obs_context_size,
-                nhead=self.cfg.model_downstream.nhead,
-                d_hid=self.cfg.model_downstream.d_hid,
-                num_layers=self.cfg.model_downstream.num_layers,
-                dropout=self.cfg.model_downstream.dropout,
-                obs_len=self.cfg.model_downstream.obs_len,
-                n_registers=self.cfg.model_downstream.n_registers,
-            )
-        elif self.cfg.model_downstream.policy == "avg":
-            controller = PoolingPolicy(
-                controller, self.cfg.model_downstream.obs_context_size
-            )
-
-        elif self.cfg.model_downstream.policy == "mlp":
-            controller = MLPPolicy(
-                controller,
-                self.cfg.model_downstream.obs_context_size,
-                self.cfg.model_downstream.d_hid,
-                self.cfg.model_downstream.num_layers,
-                self.cfg.model_downstream.dropout,
-                self.cfg.model_downstream.obs_len,
-            )
-
-        # removing these config keys since they're no longer needed
-        image_encoder.device = self.device
-        self.cfg.finetune = self.cfg.model_downstream.image_encoder.freeze_weights
-        del self.cfg.model_downstream.image_encoder
-        del self.cfg.model_downstream.goal_encoder
-        del self.cfg.model_downstream.controller
-        model = EndToEnd(
-            image_encoder, goal_encoder, controller, **self.cfg.model_downstream
-        )
-        model.image_compressor = copy.deepcopy(pretext_model.image_compressor)
-
-        if (
-            "cuda" in str(self.device)
-            and self.cfg.train_params.device.split(":")[1] == "a"
-        ):
-            pretext_model = torch.nn.DataParallel(model)
-
-        return model.to(self.device), pretext_model.to(self.device)
+        self.accelerator.print(f"{datetime.now():%Y-%m-%d %H:%M:%S} - INITIALIZING the model!")
+        model, pretext_model = build_models(self.cfg, self.device, log=self.accelerator.print)
+        if self.accelerator.num_processes > 1 and self.cfg.train_params.sync_bn:
+            pretext_model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(pretext_model)
+        return model, pretext_model
 
     @torch.no_grad()
     def update_weights(self):
-        self.model.image_encoder.load_state_dict(self.pretext_model.img_backbone.state_dict(), strict=False)
-        if self.cfg.finetune:
-            self.model.image_encoder.requires_grad_(False)
+        """Copies the pretext weights into the downstream probe"""
+        src = self.accelerator.unwrap_model(self.pretext_model)
+        dst = self.accelerator.unwrap_model(self.model)
+        dst.image_encoder.load_state_dict(src.img_backbone.state_dict())
+        dst.image_compressor.load_state_dict(src.image_compressor.state_dict())
+        if isinstance(dst.controller, TransformerPolicy):
+            dst.controller.ctx_token_emb.copy_(src.ctx_token_emb)
+            # copy the weights of the transformer as well, but don't freeze the weights
+            dst.controller.transformer_encoder.load_state_dict(src.transformer_encoder.state_dict())
+            dst.controller.ln.load_state_dict(src.ln.state_dict())
+            # the ctx token and the frames share positions; the policy then has the goal token before the registers
+            n = 1 + self.cfg.model.obs_len
+            dst.controller.pos_encoder.positional_encoding[:, :n].copy_(
+                src.positional_encoding.positional_encoding[:, :n]
+            )
 
-        self.model.image_compressor.load_state_dict(self.pretext_model.image_compressor.state_dict(), strict=False)
-        if self.cfg.finetune:
-            self.model.image_compressor.requires_grad_(False)
-
-        self.model.controller.ctx_token_emb.copy_(self.pretext_model.ctx_token_emb)
-        if self.cfg.finetune:
-            self.model.controller.ctx_token_emb.requires_grad_(False)
-        # copy the weights of the transformer as well, but don't freeze the weights
-        self.model.controller.transformer_encoder.load_state_dict(self.pretext_model.transformer_encoder.state_dict(),
-                                                                  strict=False)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
